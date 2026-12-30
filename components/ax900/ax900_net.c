@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// High-throughput RX ring buffering and prompt USB TX service.
 #include "ax900_internal.h"
 #include "aic8800_protocol.h"
 #include "ax900_rx.h"
@@ -28,7 +29,10 @@ static portMUX_TYPE io_lock=portMUX_INITIALIZER_UNLOCKED;
 static struct {
     ax900_device_t *d;
     esp_netif_t *netif;
-    QueueHandle_t rx,tx,eap_rx;
+    ax_packet_t *rx_ring[AX_RX_DEPTH];
+    unsigned rx_head,rx_tail,eap_queued;
+    bool rx_ready;
+    QueueHandle_t tx,eap_rx;
     struct wpa_sm *sm;
     struct eapol_sm *eapol;
     struct eap_peer_config eap_config;
@@ -39,12 +43,51 @@ static struct {
     uint8_t keys[5];
     atomic_bool authenticated, has_ip, ip_lost;
     atomic_uint generation;
-    bool authorize, failed, recycled, save_attempted;
+    bool authorize, failed, recycled, save_attempted, sta_probed;
     uint16_t reason;
     int64_t deadline, dhcp_deadline;
     unsigned dhcp_retries;
     ax900_ipv4_info_t addresses;
+    ax900_sta_info_t sta_info;
 } net;
+
+bool ax900_get_sta_info(ax900_sta_info_t *out){
+    if(!out)return false;
+    taskENTER_CRITICAL(&io_lock);
+    bool valid=net.authenticated && net.sta_info.valid;
+    if(valid)*out=net.sta_info;else memset(out,0,sizeof(*out));
+    taskEXIT_CRITICAL(&io_lock);return valid;
+}
+static void probe_sta_info(ax900_device_t *d){
+    if(!d || d->station==0xff || d->fault || d->gone || d->stopping)return;
+    struct aic_wire_mm_get_sta_info_req req={.station_index=d->station};
+    struct aic_wire_mm_get_sta_info_cfm cfm={0};
+    size_t got=0;
+    esp_err_t e=ax_command_optional(d,AIC_MM_GET_STA_INFO_REQ,AIC_MM_GET_STA_INFO_CFM,
+                                    &req,sizeof(req),&cfm,sizeof(cfm),&got,300);
+    if(e!=ESP_OK || got<12){
+        struct aic_wire_mm_get_sta_info_compat_req compat={.station_index=d->station};
+        got=0;
+        e=ax_command_optional(d,AIC_MM_GET_STA_INFO_REQ,AIC_MM_GET_STA_INFO_CFM,
+                              &compat,sizeof(compat),&cfm,sizeof(cfm),&got,300);
+    }
+    if(e!=ESP_OK || got<12){
+        ESP_LOGI("AXPHY","sta_info unavailable (%s, got=%u)",esp_err_to_name(e),(unsigned)got);
+        return;
+    }
+    ax900_sta_info_t info={
+        .valid=true,.rssi=cfm.rssi,.rate_info=cfm.rate_info,
+        .tx_failed=cfm.tx_failed,
+        .ack_failed=got>=sizeof(cfm)?cfm.ack_failed:0,
+        .ack_succeeded=got>=sizeof(cfm)?cfm.ack_succeeded:0,
+        .channel_time=got>=sizeof(cfm)?cfm.channel_time:0,
+        .channel_busy_time=got>=sizeof(cfm)?cfm.channel_busy_time:0,
+        .channel_tx_busy_time=got>=sizeof(cfm)?cfm.channel_tx_busy_time:0
+    };
+    taskENTER_CRITICAL(&io_lock);net.sta_info=info;taskEXIT_CRITICAL(&io_lock);
+    ESP_LOGI("AXPHY","sta rssi=%d rate=0x%08lx tx_fail=%lu bytes=%u",
+             (int)info.rssi,(unsigned long)info.rate_info,(unsigned long)info.tx_failed,(unsigned)got);
+}
 
 bool ax900_get_ipv4_info(ax900_ipv4_info_t *out){
     if(!out)return false;
@@ -74,6 +117,7 @@ static esp_err_t network_tx(void *handle,void *data,size_t length) {
     unsigned depth=queued?uxQueueMessagesWaiting(net.tx):0;
     taskEXIT_CRITICAL(&io_lock);
     if(!queued){ax_pool_release(p);ax_metric_add(current?AX900_TX_QUEUE_FULL:AX900_TX_STALE,1);return current?ESP_ERR_NO_MEM:ESP_ERR_INVALID_STATE;}
+    if(depth==1)ax_wake_tx();
     ax_metric_peak(AX900_TX_QUEUE_PEAK,depth);
     return ESP_OK;
 }
@@ -108,18 +152,19 @@ esp_err_t ax_net_init(ax900_device_t *d) {
         base.if_key="AX900";base.if_desc="AX900 USB Wi-Fi";base.route_prio=90;
         esp_netif_driver_ifconfig_t driver={.handle=&net,.transmit=network_tx,.driver_free_rx_buffer=free_rx};
         esp_netif_config_t cfg={.base=&base,.driver=&driver,.stack=ESP_NETIF_NETSTACK_DEFAULT_ETH};
-        net.rx=xQueueCreate(32,sizeof(ax_packet_t *));net.tx=xQueueCreate(24,sizeof(ax_packet_t *));
-        net.eap_rx=xQueueCreate(8,sizeof(ax_packet_t *));
+        net.rx_head=net.rx_tail=net.eap_queued=0;net.rx_ready=true;
+        net.tx=xQueueCreate(AX_TX_COUNT,sizeof(ax_packet_t *));
+        net.eap_rx=xQueueCreate(AX_AUTH_COUNT,sizeof(ax_packet_t *));
         net.netif=esp_netif_new(&cfg);
-        e=(!net.netif || !net.rx || !net.tx || !net.eap_rx)?ESP_ERR_NO_MEM:ESP_OK;
+        e=(!net.netif || !net.tx || !net.eap_rx)?ESP_ERR_NO_MEM:ESP_OK;
         if(e==ESP_OK)e=esp_event_handler_register(IP_EVENT,IP_EVENT_ETH_GOT_IP,ip_event,NULL);
         if(e==ESP_OK)e=esp_event_handler_register(IP_EVENT,IP_EVENT_ETH_LOST_IP,ip_event,NULL);
         if(e!=ESP_OK){
             esp_event_handler_unregister(IP_EVENT,IP_EVENT_ETH_GOT_IP,ip_event);
             esp_event_handler_unregister(IP_EVENT,IP_EVENT_ETH_LOST_IP,ip_event);
             if(net.netif)esp_netif_destroy(net.netif);
-            if(net.rx)vQueueDelete(net.rx);if(net.tx)vQueueDelete(net.tx);if(net.eap_rx)vQueueDelete(net.eap_rx);
-            net.netif=NULL;net.rx=net.tx=net.eap_rx=NULL;return e;
+            if(net.tx)vQueueDelete(net.tx);if(net.eap_rx)vQueueDelete(net.eap_rx);
+            net.netif=NULL;net.tx=net.eap_rx=NULL;net.rx_ready=false;return e;
         }
     }
     net.d=d;memset(net.keys,0xff,sizeof(net.keys));net.recycled=false;
@@ -127,11 +172,16 @@ esp_err_t ax_net_init(ax900_device_t *d) {
     esp_netif_action_start(net.netif,NULL,0,NULL);
     return ESP_OK;
 }
+static void drain_rx_ring(void) {
+    while(net.rx_tail!=net.rx_head){
+        ax_pool_release(net.rx_ring[net.rx_tail++&(AX_RX_DEPTH-1)]);
+    }
+}
 static void drain(QueueHandle_t q) {ax_packet_t *p;while(q && xQueueReceive(q,&p,0)==pdTRUE)ax_pool_release(p);}
 static void clear_link(void) {
-    net.save_attempted=false;net.ip_lost=false;net.dhcp_retries=0;net.failed=false;
+    net.save_attempted=false;net.sta_probed=false;net.ip_lost=false;net.dhcp_retries=0;net.failed=false;
     taskENTER_CRITICAL(&io_lock);
-    net.authenticated=false;atomic_fetch_add(&net.generation,1);
+    net.authenticated=false;memset(&net.sta_info,0,sizeof(net.sta_info));atomic_fetch_add(&net.generation,1);
     taskEXIT_CRITICAL(&io_lock);
     net.has_ip=false;net.dhcp_deadline=0;net.authorize=false;net.deadline=0;
     if(net.netif)esp_netif_action_disconnected(net.netif,NULL,0,NULL);
@@ -140,7 +190,7 @@ static void clear_link(void) {
     ax_free_connect_request(net.credentials);net.credentials=NULL;
     memset(&net.eap_config,0,sizeof(net.eap_config));
     net.wpa_state=WPA_DISCONNECTED;
-    drain(net.rx);drain(net.tx);drain(net.eap_rx);
+    drain_rx_ring();drain(net.tx);drain(net.eap_rx);net.eap_queued=0;
     ax_link_state(false,false,false,NULL,net.reason);
     if(net.d){net.d->associated=false;net.d->station=0xff;net.d->link_event=false;net.d->disconnected=false;}
 }
@@ -289,12 +339,27 @@ static esp_err_t connect_request(ax900_device_t *d,ax_connect_request_t *request
     }
     memcpy(d->bssid,ap->bssid,6);
     memset(net.keys,0xff,sizeof(net.keys));d->station=0xff;d->link_event=false;d->disconnected=false;d->associated=false;
-    esp_err_t confirmation=confirm_target(d,ap);
+    d->phy.target=ap->frequency;
+    d->phy.ap=(ax_ap_phy_t){0};
+    d->probing_target=true;
+    // A successful scan confirmation need not include a beacon. Retry only
+    // this channel and BSSID, before association and without retrying auth.
+    esp_err_t confirmation=ESP_FAIL;
+    for(unsigned attempt=1;attempt<=3;attempt++){
+        confirmation=confirm_target(d,ap);
+        if(confirmation!=ESP_OK || d->gone || d->stopping || d->fault ||
+           d->phy.blocked || TAB5_PHY_LIMIT==AX_PHY_HT40 || ap->frequency<=5000 ||
+           (d->phy.ap.vht && d->phy.ap.center) || attempt==3)break;
+        ESP_LOGI("AXPHY","incomplete target report, repeating scan %u/3",attempt+1);
+        vTaskDelay(pdMS_TO_TICKS(120));
+    }
+    d->probing_target=false;
     if(confirmation!=ESP_OK){ax_issue_if_clear(AX900_ISSUE_ASSOCIATION);return confirmation;}
+    TRY(ax_configure_target(d));
     struct aic_wire_sm_connect_req req={0};
     req.ssid.length=ap->ssid_len;memcpy(req.ssid.array,ap->raw_ssid,ap->ssid_len);
     memcpy(&req.bssid,ap->bssid,6);req.channel.frequency=ap->frequency;
-    req.channel.band=ap->frequency>5000;req.channel.tx_power=15;req.vif_index=d->vif;req.uapsd_queues=1;
+    req.channel.band=ap->frequency>5000;req.channel.tx_power=15;req.vif_index=d->vif;req.uapsd_queues=0;
     ((uint8_t *)&req.control_port_ethertype)[0]=0x88;((uint8_t *)&req.control_port_ethertype)[1]=0x8e;
     if(ap->secured) {
         if((request->enterprise?!ap->enterprise:!ap->wpa2_psk) || ap->pmf_required)return ESP_ERR_NOT_SUPPORTED;
@@ -329,7 +394,7 @@ static esp_err_t connect_request(ax900_device_t *d,ax_connect_request_t *request
     ax_link_state(true,false,false,ap->ssid,0);ax_status("Associating with access point");
     uint8_t reply[4];size_t got=0;
     esp_err_t e=ax_command(d,AIC_SM_CONNECT_REQ,AIC_SM_CONNECT_CFM,&req,sizeof(req),reply,sizeof(reply),&got);
-    if(e!=ESP_OK || got<1 || reply[0]){ax_issue_if_clear(AX900_ISSUE_ASSOCIATION);clear_link();return e==ESP_OK?ESP_FAIL:e;}
+    if(e!=ESP_OK || got<1 || reply[0]){ax_phy_result(&d->phy,0,true);ax_issue_if_clear(AX900_ISSUE_ASSOCIATION);clear_link();return e==ESP_OK?ESP_FAIL:e;}
     net.deadline=esp_timer_get_time()+(request->enterprise?90000000:30000000);return ESP_OK;
 }
 esp_err_t ax_net_connect(ax900_device_t *d,ax_connect_request_t *request) {
@@ -337,15 +402,32 @@ esp_err_t ax_net_connect(ax900_device_t *d,ax_connect_request_t *request) {
     if(result!=ESP_OK && net.d==d){ax_issue_if_clear(result==ESP_ERR_NO_MEM?AX900_ISSUE_MEMORY:AX900_ISSUE_CONNECTION);clear_link();}
     return result;
 }
-static void enqueue_rx(void *ctx,const uint8_t *data,size_t length,bool encrypted) {
-    if(length>1518 || !net.rx)return;
-    bool eapol=length>=14 && data[12]==0x88 && data[13]==0x8e;
+_Static_assert(sizeof(((ax_packet_t*)0)->bytes)>=AX_ETH_MAX,"RX pool slot too small");
+_Static_assert((AX_RX_DEPTH&(AX_RX_DEPTH-1))==0,"AX_RX_DEPTH must be power of two");
+static void enqueue_rx(void *ctx,const uint8_t *dst,const uint8_t *src,
+                       const uint8_t *body,size_t body_len,bool encrypted) {
+    if(body_len<2 || body_len>AX_ETH_MAX-12 || !net.rx_ready)return;
+    bool eapol=body[0]==0x88 && body[1]==0x8e;
     ax_packet_t *p=ax_pool_acquire(eapol?AX_PACKET_EAPOL:AX_PACKET_RX);
     if(!p){ax_packet_count(false,true);ax_metric_add(AX900_RX_POOL_EMPTY,1);return;}
-    p->generation=atomic_load(&net.generation);p->len=length;p->encrypted=encrypted;memcpy(p->bytes,data,length);
-    QueueHandle_t queue=eapol?net.eap_rx:net.rx;
-    if(xQueueSend(queue,&p,0)!=pdTRUE){ax_pool_release(p);ax_packet_count(false,true);ax_metric_add(AX900_RX_QUEUE_FULL,1);}
-    else ax_metric_peak(AX900_RX_QUEUE_PEAK,uxQueueMessagesWaiting(net.rx)+uxQueueMessagesWaiting(net.eap_rx));
+    p->generation=atomic_load(&net.generation);p->len=12+body_len;p->encrypted=encrypted;
+#ifdef TAB5_RX_BASELINE
+    // Probe only: reproduce the previous temporary frame followed by a pool copy.
+    uint8_t tmp[AX_ETH_MAX];
+    ax_write_ethernet(tmp,dst,src,body,body_len);
+    __asm__ volatile("" : : "r"(tmp) : "memory");
+    memcpy(p->bytes,tmp,p->len);
+#else
+    ax_write_ethernet(p->bytes,dst,src,body,body_len);
+#endif
+    if(eapol){
+        if(xQueueSend(net.eap_rx,&p,0)!=pdTRUE){ax_pool_release(p);ax_packet_count(false,true);ax_metric_add(AX900_RX_QUEUE_FULL,1);}
+        else{net.eap_queued++;ax_metric_peak(AX900_RX_QUEUE_PEAK,(unsigned)(net.rx_head-net.rx_tail)+net.eap_queued);}
+    }else{
+        unsigned depth=(unsigned)(net.rx_head-net.rx_tail);
+        if(depth>=AX_RX_DEPTH){ax_pool_release(p);ax_packet_count(false,true);ax_metric_add(AX900_RX_QUEUE_FULL,1);}
+        else{net.rx_ring[net.rx_head++&(AX_RX_DEPTH-1)]=p;ax_metric_peak(AX900_RX_QUEUE_PEAK,depth+1u+net.eap_queued);}
+    }
 }
 void ax_net_receive(void *arg,const uint8_t *record,size_t length) {
     ax900_device_t *d=arg;
@@ -357,6 +439,12 @@ void ax_net_receive(void *arg,const uint8_t *record,size_t length) {
     }
     if(!d->associated)return;
     if(!ax_decode_rx(record,length,d->vif,d->bssid,enqueue_rx,NULL)){ax_packet_count(false,true);ax_metric_add(AX900_RX_MALFORMED,1);}
+}
+bool ax_rx_backlog(void){
+    return net.rx_head!=net.rx_tail || net.eap_queued>0;
+}
+bool ax_tx_backlog(void){
+    return net.tx && uxQueueMessagesWaiting(net.tx)>0;
 }
 void ax_net_poll(ax900_device_t *d) {
     if(d!=net.d || d->fault || d->gone || d->stopping)return;
@@ -387,7 +475,11 @@ void ax_net_poll(ax900_device_t *d) {
     }
     ax_packet_t *p;
     for(unsigned budget=0;budget<32 && !d->fault && !d->gone;budget++) {
-        if(xQueueReceive(net.eap_rx,&p,0)!=pdTRUE && xQueueReceive(net.rx,&p,0)!=pdTRUE)break;
+        if(net.eap_queued && xQueueReceive(net.eap_rx,&p,0)==pdTRUE){
+            net.eap_queued--;
+        }else if(net.rx_tail!=net.rx_head){
+            p=net.rx_ring[net.rx_tail++&(AX_RX_DEPTH-1)];
+        }else break;
         if(p->generation!=atomic_load(&net.generation)){ax_metric_add(AX900_RX_STALE,1);ax_pool_release(p);continue;}
         ax_metric_add(AX900_RX_BYTES,p->len);
         ax_packet_count(false,false);
@@ -412,6 +504,7 @@ void ax_net_poll(ax900_device_t *d) {
     if(net.failed || (net.deadline && esp_timer_get_time()>net.deadline)) {
         bool diagnostic=net.credentials && net.credentials->association_test;
         bool timeout=!net.failed;
+        if(timeout && !d->associated)ax_phy_result(&d->phy,0,true);
         if(!diagnostic)ax_issue_if_clear(timeout?AX900_ISSUE_AUTH_TIMEOUT:AX900_ISSUE_AUTHENTICATION);
         ax_net_disconnect(d,net.reason?net.reason:15);net.failed=false;
         ax_status(diagnostic?"Association test ended":timeout?"Connection timed out":"WPA2 authentication failed");
@@ -421,6 +514,9 @@ void ax_net_poll(ax900_device_t *d) {
     if(net.authorize && d->associated) {
         net.authorize=false;uint8_t req[2]={d->station,1};
         if(ax_command(d,AIC_ME_CONTROL_PORT_REQ,AIC_ME_CONTROL_PORT_CFM,req,sizeof(req),NULL,0,NULL)==ESP_OK) {
+            struct aic_wire_me_set_ps_mode_req ps={.state=AIC_ME_PS_MODE_OFF};
+            esp_err_t ps_rc=ax_command_optional(d,AIC_ME_SET_PS_MODE_REQ,AIC_ME_SET_PS_MODE_CFM,&ps,sizeof(ps),NULL,0,NULL,300);
+            ESP_LOGI("AXPHY","power_save=OFF (%s)",esp_err_to_name(ps_rc));
             net.authenticated=true;net.deadline=0;net.dhcp_retries=0;net.dhcp_deadline=esp_timer_get_time()+30000000;ax_link_state(false,true,true,net.ap.ssid,0);
             ax_status("Authenticated; requesting DHCP address");esp_netif_action_connected(net.netif,NULL,0,NULL);
         } else {net.failed=true;net.reason=1;}
@@ -439,12 +535,16 @@ void ax_net_poll(ax900_device_t *d) {
             ax_issue_set(AX900_ISSUE_DHCP);ax_net_disconnect(d,3);ax_status("DHCP retry limit reached");ax_reconnect_lost(false);return;
         }
     }
+    if(net.authenticated && net.has_ip && !net.sta_probed){
+        net.sta_probed=true;
+        probe_sta_info(d);
+    }
     if(net.authenticated && net.has_ip && net.credentials && !net.credentials->skip_save && !net.save_attempted) {
         net.save_attempted=true;
         esp_err_t e=ax_profile_save(net.credentials);ax_profile_status(e==ESP_OK,e);
         ESP_LOGI("AX900","Wi-Fi profile save: %s",esp_err_to_name(e));
     }
-    for(unsigned budget=0;budget<8 && !d->fault && !d->gone && ax_data_tx_available(d) && xQueueReceive(net.tx,&p,0)==pdTRUE;budget++) {
+    for(unsigned budget=0;budget<16 && !d->fault && !d->gone && ax_data_tx_available(d) && xQueueReceive(net.tx,&p,0)==pdTRUE;budget++) {
         if(net.authenticated && p->generation==atomic_load(&net.generation)){
             if(ax_data_tx_async(d,p->bytes,p->len)!=ESP_OK)ax_metric_add(AX900_TX_USB_FAILED,1);
         } else ax_metric_add(AX900_TX_STALE,1);
@@ -466,8 +566,9 @@ esp_err_t ax_net_deinit(void){
         esp_event_handler_unregister(IP_EVENT,IP_EVENT_ETH_LOST_IP,ip_event);
         esp_netif_destroy(net.netif);net.netif=NULL;
     }
-    if(net.rx)vQueueDelete(net.rx);if(net.tx)vQueueDelete(net.tx);if(net.eap_rx)vQueueDelete(net.eap_rx);
-    net.rx=net.tx=net.eap_rx=NULL;
+    drain_rx_ring();net.rx_ready=false;net.eap_queued=0;
+    if(net.tx)vQueueDelete(net.tx);if(net.eap_rx)vQueueDelete(net.eap_rx);
+    net.tx=net.eap_rx=NULL;
     if(eap_methods_registered){eap_peer_unregister_methods();eap_methods_registered=false;}
     ax_supplicant_reset();return ax_pool_destroy();
 }

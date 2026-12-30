@@ -19,19 +19,22 @@ int os_get_reltime(struct os_reltime *t) { int64_t n=esp_timer_get_time();t->sec
 int os_get_time(struct os_time *t) { struct timeval v;gettimeofday(&v,NULL);t->sec=v.tv_sec;t->usec=v.tv_usec;return 0; }
 struct ax_timeout { eloop_timeout_handler fn;void *ctx,*user;int64_t deadline; };
 static struct ax_timeout timers[16];
+static unsigned active_timers;
 int eloop_register_timeout(unsigned s,unsigned us,eloop_timeout_handler fn,void *ctx,void *user) {
-    for(size_t i=0;i<16;i++)if(!timers[i].fn) {timers[i]=(struct ax_timeout){fn,ctx,user,esp_timer_get_time()+(int64_t)s*1000000+us};return 0;}
+    for(size_t i=0;i<16;i++)if(!timers[i].fn) {timers[i]=(struct ax_timeout){fn,ctx,user,esp_timer_get_time()+(int64_t)s*1000000+us};active_timers++;return 0;}
     return -1;
 }
 int eloop_cancel_timeout(eloop_timeout_handler fn,void *ctx,void *user) {
-    int n=0;for(size_t i=0;i<16;i++)if(timers[i].fn==fn && (ctx==ELOOP_ALL_CTX || timers[i].ctx==ctx) && (user==ELOOP_ALL_CTX || timers[i].user==user)){timers[i].fn=NULL;n++;}return n;
+    int n=0;for(size_t i=0;i<16;i++)if(timers[i].fn==fn && (ctx==ELOOP_ALL_CTX || timers[i].ctx==ctx) && (user==ELOOP_ALL_CTX || timers[i].user==user)){timers[i].fn=NULL;active_timers--;n++;}return n;
 }
 int eloop_is_timeout_registered(eloop_timeout_handler fn,void *ctx,void *user) {
+    if(!active_timers)return 0;
     for(size_t i=0;i<16;i++)if(timers[i].fn==fn && timers[i].ctx==ctx && timers[i].user==user)return 1;return 0;
 }
-void ax_supplicant_reset(void){memset(timers,0,sizeof(timers));}
+void ax_supplicant_reset(void){memset(timers,0,sizeof(timers));active_timers=0;}
 void ax_supplicant_poll(void) {
-    int64_t now=esp_timer_get_time();for(size_t i=0;i<16;i++)if(timers[i].fn && timers[i].deadline<=now){struct ax_timeout t=timers[i];timers[i].fn=NULL;t.fn(t.ctx,t.user);}
+    if(!active_timers)return;
+    int64_t now=esp_timer_get_time();for(size_t i=0;i<16;i++)if(timers[i].fn && timers[i].deadline<=now){struct ax_timeout t=timers[i];timers[i].fn=NULL;active_timers--;t.fn(t.ctx,t.user);}
 }
 static int digest(mbedtls_md_type_t type,const u8 *key,size_t keylen,size_t count,const u8 *addr[],const size_t *len,u8 *out) {
     mbedtls_md_context_t c;mbedtls_md_init(&c);const mbedtls_md_info_t *info=mbedtls_md_info_from_type(type);

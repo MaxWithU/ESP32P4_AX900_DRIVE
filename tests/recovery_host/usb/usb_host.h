@@ -25,6 +25,7 @@ typedef struct { bool is_synchronous; unsigned max_num_event_msg; struct { void 
 #define USB_TRANSFER_STATUS_COMPLETED 0
 #define USB_TRANSFER_STATUS_CANCELED 1
 #define USB_TRANSFER_STATUS_STALL 2
+#define USB_TRANSFER_STATUS_ERROR 3
 #define USB_TRANSFER_FLAG_ZERO_PACK 1
 #define USB_HOST_CLIENT_EVENT_NEW_DEV 1
 #define USB_HOST_CLIENT_EVENT_DEV_GONE 2
@@ -36,6 +37,7 @@ esp_err_t usb_host_endpoint_halt(usb_device_handle_t d,uint8_t ep);
 esp_err_t usb_host_endpoint_flush(usb_device_handle_t d,uint8_t ep);
 esp_err_t usb_host_endpoint_clear(usb_device_handle_t d,uint8_t ep);
 esp_err_t usb_host_client_handle_events(usb_host_client_handle_t c,unsigned ticks);
+esp_err_t usb_host_client_unblock(usb_host_client_handle_t c);
 esp_err_t usb_host_device_open(usb_host_client_handle_t c,uint8_t address,usb_device_handle_t *d);
 esp_err_t usb_host_device_close(usb_host_client_handle_t c,usb_device_handle_t d);
 esp_err_t usb_host_get_device_descriptor(usb_device_handle_t d,const usb_device_desc_t **desc);

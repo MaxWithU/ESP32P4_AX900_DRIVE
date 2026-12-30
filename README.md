@@ -19,6 +19,17 @@
 - 两次连续无账号关联测试通过，覆盖断开后接口重建和重新扫描。实机扫描曾缓存 64 个热点，其中 45 个为 5 GHz；数量随环境变化，64 为缓存上限。
 - USB 报文解析通过 ASan / UBSan 检查，包括实机报文、截断、聚合及 100,000 组异常输入。
 
+## 高吞吐优化与新增能力
+
+针对 ESP32-P4 高带宽实时流媒体 / 低延迟场景，驱动已完成以下数据通路与射频优化（均可在 `menuconfig → AX900 USB Wi-Fi` 配置）：
+
+- **USB Bulk IN 流水线接收**（`CONFIG_AX900_USB_RX_PIPELINE`、`CONFIG_AX900_USB_RX_DEPTH`）：运行时并发提交多个 16 KiB USB IN 传输并预留备用槽，在解析已完成报文前即重新投递下一个 URB，消除 USB 总线空闲间隙；支持数据端点瞬时错误通过 `usb_host_endpoint_clear()` 原地恢复（5 秒内最多 3 次），不中断已有连接。
+- **动态 5 GHz 宽频 PHY（HT40 / VHT80 / HE80）**（`CONFIG_AX900_PHY_MODE`）：关联前对目标 AP 信道执行定向 Beacon 探测并核对芯片 `MM_VERSION` 特性位，双门控通过后启用 80 MHz VHT80 / HE80；若 AP 拒绝或连续协商窄带宽则自动安全回退到 HT40。
+- **零中间拷贝解码与分级包池**：`ax_decode_rx()` 直接写入目标包槽避免 1518 字节栈缓冲二次拷贝；RX 改为 128 槽无锁 SPSC 环形缓冲，包池扩展至 192 槽（24 TX / 160 RX / 8 EAPOL）并采用 `ctz` O(1) 位图分配；优先使用内部 SRAM 热点 RX 槽（同时保留 ≥196 KiB 内部 SRAM 余量），降低 PSRAM 总线争用。
+- **低延迟调度与无锁统计**：lwIP 入队立即通过 `usb_host_client_unblock()` 唤醒 USB 任务，单轮 TX 批量提升至 16 包；稳态收发走快速路径，将 128 设备表扫描与周期家务延后至 50 ms 间隔；热点指标与包计数改为 RV32A 安全无锁原子操作；空闲态跳过 supplicant 定时器扫描。
+- **射频低延迟策略与链路遥测**：认证完成后自动发送非故障式 `AIC_ME_SET_PS_MODE_REQ` 关闭 Wi-Fi 省电；支持关闭蓝牙共存 null-CTS 暂停（`CONFIG_AX900_DISABLE_BT_COEX`）；双频扫描优先 5 GHz；新增 `ax900_capabilities_t.channel_mhz`（实测协商带宽 20/40/80 MHz）和 `ax900_get_sta_info(ax900_sta_info_t *)`（实时 RSSI、速率与信道统计）。
+- **实机性能参考**：在 M5Stack Tab5（ESP32-P4 rev v1.3）+ AX900 5 GHz 80 MHz 实机测得 **78.26 Mbps** 零丢包 UDP 吞吐，并支撑 720p 60 FPS 实时桌面串流稳定运行。
+
 环境：ESP-IDF **5.5.2**、ESP32-P4 rev v1.3、16 MB Flash、Tab5 V3。AX900 芯片寄存器为 `0xe1078820`，运行固件为 `0x06090100`。其他同名 AX900 产品、USB ID 和芯片版本尚未验证；产品名称或 USB ID 不能单独确定芯片子型号。详见 [验证记录](VALIDATION.json)。
 
 ## 获取与构建

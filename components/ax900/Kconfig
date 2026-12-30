@@ -1,4 +1,36 @@
 menu "AX900 USB Wi-Fi"
+choice AX900_PHY_MODE
+    prompt "Maximum 5 GHz PHY mode"
+    default AX900_PHY_MODE_HE80
+    help
+        Maximum negotiated 5 GHz PHY profile. Wide 80 MHz modes (VHT80 / HE80)
+        are gated on both the live AP beacon probe and device capability report,
+        with automatic fallback to HT40 on narrow APs or rejection.
+    config AX900_PHY_MODE_HT40
+        bool "HT40 (802.11n, 40 MHz conservative)"
+    config AX900_PHY_MODE_VHT80
+        bool "VHT80 (802.11ac, 80 MHz)"
+    config AX900_PHY_MODE_HE80
+        bool "HE80 (802.11ax, 80 MHz)"
+endchoice
+config AX900_USB_RX_PIPELINE
+    bool "Pipeline USB Bulk IN RX with a spare buffer"
+    default y
+    help
+        Pre-submits a spare 16 KiB USB Bulk IN transfer before parsing completed
+        RX records, eliminating USB idle gaps under high-throughput streaming.
+config AX900_USB_RX_DEPTH
+    int "Concurrent USB Bulk IN RX transfers (2..4)"
+    range 2 4
+    default 2
+    help
+        Number of simultaneously queued 16 KiB USB Bulk IN transfers in runtime mode.
+config AX900_DISABLE_BT_COEX
+    bool "Disable Bluetooth coexistence null-CTS pauses"
+    default y
+    help
+        Disables BT/Wi-Fi coexistence null-CTS airtime pauses when Bluetooth on
+        the AX900 adapter is not used.
 config AX900_FAULT_INJECTION
     bool "Enable local serial fault injection diagnostics"
     default n

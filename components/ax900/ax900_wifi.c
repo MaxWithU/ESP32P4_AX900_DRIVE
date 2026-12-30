@@ -19,6 +19,28 @@ static void channel(uint8_t *out,unsigned number,bool band5,bool passive) {
 static esp_err_t command(ax900_device_t *d,uint16_t req,uint16_t cfm,const void *p,size_t n) {
     return ax_command(d,req,cfm,p,n,NULL,0,NULL);
 }
+static esp_err_t apply_mode(ax900_device_t *d,ax_phy_mode_t mode){
+    struct aic_wire_me_config_req me;
+    ax_phy_config(&me,mode);
+    TRY(command(d,AIC_ME_CONFIG_REQ,AIC_ME_CONFIG_CFM,&me,sizeof me));
+    d->phy.mode=mode;
+    return ESP_OK;
+}
+// Only run on the driver worker, never issue a command from an RX callback.
+esp_err_t ax_configure_target(ax900_device_t *d){
+    ax900_radio_config_t policy;ax900_get_radio_config(&policy);
+    ax_phy_state_t *s=&d->phy;
+    ax_phy_mode_t mode=ax_phy_choose(s,TAB5_PHY_LIMIT,s->target,d->supports_5ghz,policy.allow_dfs);
+    ESP_LOGI("AXPHY","target=%u vht=%u he=%u center_channel=%u blocked=%u selected=%s",
+             (unsigned)s->target,(unsigned)s->ap.vht,(unsigned)s->ap.he,(unsigned)s->ap.center,
+             (unsigned)s->blocked,ax_phy_name(mode));
+    if(mode==s->mode)return ESP_OK;
+    esp_err_t e=apply_mode(d,mode);
+    if(e==ESP_OK || mode==AX_PHY_HT40)return e;
+    s->blocked=true;
+    if(d->gone || d->fault || d->stopping)return e;
+    return apply_mode(d,AX_PHY_HT40);
+}
 esp_err_t ax_runtime_init(ax900_device_t *d) {
     struct aic_wire_mm_set_stack_start_req stack={.start=1,.vendor_info=0x20};
     struct aic_wire_mm_set_stack_start_cfm stack_reply={.supports_5ghz=d->supports_5ghz};size_t got=0;
@@ -60,12 +82,11 @@ esp_err_t ax_runtime_init(ax900_device_t *d) {
     if(got!=sizeof(version))return ESP_ERR_INVALID_RESPONSE;
     ESP_LOGI("AX900","RUNTIME_VERSION=%08lx features=%08lx PHY=%08lx",(unsigned long)version.lmac_version,(unsigned long)version.features,(unsigned long)version.phy_version1);
     ax_radio_report(version.lmac_version,version.features);
-    // Start conservatively at HT40; D40 variants can share the D80 USB identity.
-    struct aic_wire_me_config_req me={0};
-    me.ht.capability=0x0963;me.ht.ampdu_parameters=31;me.ht.mcs_rate[0]=0xff;me.ht.mcs_rate[4]=1;
-    put16(me.ht.mcs_rate+10,150);me.ht.mcs_rate[12]=1;
-    me.tx_lifetime=1000;me.ht_supported=1;me.max_bandwidth=1;
-    TRY(command(d,AIC_ME_CONFIG_REQ,AIC_ME_CONFIG_CFM,&me,sizeof(me)));
+    d->phy.features=version.features;d->phy.phy=version.phy_version1;
+    ESP_LOGI("AXPHY","pid=%04x firmware=%08lx features=%08lx phy=%08lx map=%d limit=%s",
+             (unsigned)d->phy.pid,(unsigned long)version.lmac_version,(unsigned long)d->phy.features,
+             (unsigned long)d->phy.phy,ax_phy_map(d->phy.features),ax_phy_name(TAB5_PHY_LIMIT));
+    TRY(apply_mode(d,AX_PHY_HT40));
     ax900_radio_config_t policy;ax900_get_radio_config(&policy);
     uint8_t channels[254]={0};
     for(unsigned i=1;i<=13;i++)if(ax_channel_allowed(&policy,i,false))channel(channels+6*channels[252]++,i,false,false);
@@ -75,8 +96,13 @@ esp_err_t ax_runtime_init(ax900_device_t *d) {
     TRY(command(d,AIC_ME_CHAN_CONFIG_REQ,AIC_ME_CHAN_CONFIG_CFM,channels,sizeof(channels)));
     struct aic_wire_mm_start_req start={.uapsd_timeout=300,.lp_clock_accuracy=20};
     TRY(command(d,AIC_MM_START_REQ,AIC_MM_START_CFM,&start,sizeof(start)));
+#if defined(TAB5_AX_DISABLE_BT_COEX) || defined(CONFIG_AX900_DISABLE_BT_COEX)
+    struct aic_wire_mm_set_coex_req coex={.bt_on=0,.disable_coexnull=1,.enable_nullcts=0};
+#else
     struct aic_wire_mm_set_coex_req coex={.bt_on=1,.enable_nullcts=1};
+#endif
     TRY(command(d,AIC_MM_SET_COEX_REQ,AIC_MM_SET_COEX_CFM,&coex,sizeof(coex)));
+    ESP_LOGI("AXPHY","bt_coex=%u nullcts=%u",(unsigned)coex.bt_on,(unsigned)coex.enable_nullcts);
     uint8_t add[10]={0},reply[2];memcpy(add+2,d->mac,6);
     TRY(ax_command(d,AIC_MM_ADD_IF_REQ,AIC_MM_ADD_IF_CFM,add,sizeof(add),reply,2,&got));
     if(got!=2 || reply[0])return ESP_ERR_INVALID_RESPONSE;
@@ -85,7 +111,9 @@ esp_err_t ax_runtime_init(ax900_device_t *d) {
 }
 esp_err_t ax_scan(ax900_device_t *d) {
     bool band5=d->supports_5ghz;ax900_radio_config_t policy;ax900_get_radio_config(&policy);
-    for(unsigned band=0;band<(band5?2:1);band++) {
+    // Scan 5 GHz first so 5 GHz targets appear sooner while still covering both bands.
+    for(unsigned pass=0;pass<(band5?2u:1u);pass++) {
+        unsigned band=band5?(1u-pass):0u;
         struct aic_wire_scanu_start_req scan={0};
         memset(&scan.bssid,0xff,sizeof(scan.bssid));scan.vif_index=d->vif;
         for(unsigned i=0;i<(band?sizeof(channels5):13);i++){

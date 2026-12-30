@@ -4,7 +4,13 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
-#define AX_PACKET_COUNT 64
+#define AX_TX_COUNT 24
+// A 63360-byte window can hold 124 segments at the reduced 512-byte MSS.
+#define AX_RX_COUNT 160
+#define AX_AUTH_COUNT 8
+#define AX_AUTH_FIRST (AX_TX_COUNT+AX_RX_COUNT)
+#define AX_PACKET_COUNT (AX_AUTH_FIRST+AX_AUTH_COUNT)
+#define AX_RX_DEPTH 128
 typedef enum { AX_PACKET_TX, AX_PACKET_RX, AX_PACKET_EAPOL } ax_packet_kind_t;
 typedef struct ax_packet {uint32_t generation;size_t len;bool encrypted;uint8_t bytes[1518];} ax_packet_t;
 esp_err_t ax_pool_init(void);

@@ -5,7 +5,17 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <string.h>
-typedef void (*ax_ethernet_fn)(void *,const uint8_t *,size_t,bool);
+// These spans borrow the USB transfer only until the synchronous call returns.
+// body starts with the two-byte EtherType, followed by the network payload.
+#define AX_ETH_MAX 1518u
+typedef void (*ax_ethernet_fn)(void *,const uint8_t *dst,const uint8_t *src,
+                               const uint8_t *body,size_t body_len,bool encrypted);
+static inline void ax_write_ethernet(uint8_t *out,const uint8_t *dst,const uint8_t *src,
+                                     const uint8_t *body,size_t body_len){
+    memcpy(out,dst,6);
+    memcpy(out+6,src,6);
+    memcpy(out+12,body,body_len);
+}
 static inline bool ax_snap(const uint8_t *p,size_t n) {
     return n>=8 && p[0]==0xaa && p[1]==0xaa && p[2]==3 && !p[3] && !p[4] && (p[5]==0 || p[5]==0xf8);
 }
@@ -19,7 +29,6 @@ static inline bool ax_decode_rx(const uint8_t *r,size_t n,uint8_t vif,const uint
     bool qos=(f[0]&0x80)!=0, encrypted=(f[1]&0x40)!=0;
     size_t header=24+(qos?2:0)+((qos && (f[1]&0x80))?4:0);
     if(header>len || (f[0]&0x40))return false; // null-data has no MSDU
-    uint8_t ethernet[1518];
     if(qos && ((r[48]&1) || (f[24]&0x80))) {
         // Locate the first complete A-MSDU subframe, accounting for retained CCMP IV.
         size_t off=header;
@@ -36,8 +45,8 @@ static inline bool ax_decode_rx(const uint8_t *r,size_t n,uint8_t vif,const uint
             while(pos<len) {
                 if(len-pos<14)return false;
                 size_t msdu=(size_t)f[pos+12]<<8|f[pos+13];
-                if(msdu<8 || msdu>len-pos-14 || msdu-8>sizeof(ethernet)-14 || !ax_snap(f+pos+14,msdu))return false;
-                if(pass){memcpy(ethernet,f+pos,12);memcpy(ethernet+12,f+pos+20,msdu-6);deliver(ctx,ethernet,msdu+6,encrypted);}
+                if(msdu<8 || msdu>len-pos-14 || msdu-8>AX_ETH_MAX-14 || !ax_snap(f+pos+14,msdu))return false;
+                if(pass)deliver(ctx,f+pos,f+pos+6,f+pos+20,msdu-6,encrypted);
                 size_t end=pos+14+msdu;if(end==len)break;
                 pos+=((14+msdu+3)&~(size_t)3);
                 if(pos>len)return false;
@@ -49,9 +58,8 @@ static inline bool ax_decode_rx(const uint8_t *r,size_t n,uint8_t vif,const uint
     for(size_t i=0;i<sizeof(ivs);i++) {
         size_t off=header+ivs[i];
         if(off<=len && ax_snap(f+off,len-off)) {
-            size_t payload=len-off-8;if(payload>sizeof(ethernet)-14)return false;
-            memcpy(ethernet,f+4,6);memcpy(ethernet+6,f+16,6);
-            memcpy(ethernet+12,f+off+6,payload+2);deliver(ctx,ethernet,payload+14,encrypted);return true;
+            size_t payload=len-off-8;if(payload>AX_ETH_MAX-14)return false;
+            deliver(ctx,f+4,f+16,f+off+6,payload+2,encrypted);return true;
         }
     }
     return false;

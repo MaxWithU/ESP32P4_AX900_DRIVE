@@ -4,12 +4,19 @@
 static unsigned count;
 static uint8_t expected[64];
 static size_t expected_len;
-static void receive(void *ctx,const uint8_t *data,size_t len,bool encrypted) {
-    (void)ctx;(void)encrypted;assert(len==expected_len);assert(!memcmp(data,expected,len));count++;
+static void receive(void *ctx,const uint8_t *dst,const uint8_t *src,const uint8_t *body,size_t body_len,bool encrypted) {
+    (void)ctx;(void)encrypted;
+    uint8_t frame[AX_ETH_MAX];
+    size_t len=12+body_len;
+    assert(len==expected_len && len<=sizeof(frame));
+    ax_write_ethernet(frame,dst,src,body,body_len);
+    assert(!memcmp(frame,expected,len));count++;
 }
-static void fuzz_receive(void *ctx,const uint8_t *data,size_t len,bool encrypted) {
-    (void)ctx;(void)encrypted;assert(data && len>=14 && len<=1518);
-    volatile uint8_t last=data[len-1];(void)last;
+static void fuzz_receive(void *ctx,const uint8_t *dst,const uint8_t *src,const uint8_t *body,size_t body_len,bool encrypted) {
+    (void)ctx;(void)encrypted;
+    size_t len=12+body_len;
+    assert(dst && src && body && len>=14 && len<=AX_ETH_MAX);
+    volatile uint8_t last=body[body_len-1];(void)last;
 }
 int main(void) {
     const uint8_t bssid[6]={2,3,4,5,6,7};

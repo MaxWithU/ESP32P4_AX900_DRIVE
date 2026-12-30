@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// ESP-IDF USB transport. Wire protocol adapted from the attributed RT-Smart driver.
+// ESP-IDF USB transport with pipelined multi-URB Bulk IN RX and prompt TX service.
 #include "ax900_internal.h"
 #include "ax900_frame.h"
 #include "esp_timer.h"
 #include "aic8800_protocol.h"
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include "mbedtls/platform_util.h"
 #include "ax900_profile.h"
 #include "ax900_recovery.h"
@@ -29,6 +30,13 @@ static usb_device_handle_t opened[128];
 static bool removed[128];
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 static ax900_status_t state;
+static _Atomic uint32_t stat_tx_packets, stat_rx_packets, stat_rx_dropped;
+static atomic_bool state_dirty = true;
+static atomic_bool control_dirty = true;
+static atomic_bool usb_hotplug_dirty = true;
+static inline void mark_state_dirty(void){atomic_store_explicit(&state_dirty,true,memory_order_release);}
+static inline void mark_control_dirty(void){atomic_store_explicit(&control_dirty,true,memory_order_release);}
+static inline void mark_hotplug_dirty(void){atomic_store_explicit(&usb_hotplug_dirty,true,memory_order_release);}
 static bool scan_requested, connect_requested, disconnect_requested;
 static ax_connect_request_t *requested_connection;
 static bool forget_requested, automatic_request, operation_active, resume_requested;
@@ -50,7 +58,7 @@ esp_err_t ax900_debug_fault(ax900_fault_t fault) {
     taskENTER_CRITICAL(&lock);
     bool ready=state.ready && !state.scanning && !state.connecting && !fault_requested &&
         (fault==AX900_FAULT_RX || state.has_ip);
-    if(ready)fault_requested=fault;
+    if(ready){fault_requested=fault;mark_control_dirty();}
     taskEXIT_CRITICAL(&lock);
     return ready?ESP_OK:ESP_ERR_INVALID_STATE;
 }
@@ -91,6 +99,7 @@ void ax_profile_status(bool saved,esp_err_t error) {
     taskENTER_CRITICAL(&lock);
     state.saved_networks=count;state.credentials_saved=saved;state.profile_error=error;
     taskEXIT_CRITICAL(&lock);
+    mark_state_dirty();
 }
 void ax_parse_security(ax900_ap_t *ap);
 void ax_link_state(bool connecting, bool associated, bool authenticated, const char *ssid, uint16_t reason) {
@@ -99,8 +108,10 @@ void ax_link_state(bool connecting, bool associated, bool authenticated, const c
     state.connecting=connecting;state.associated=associated;state.authenticated=authenticated;
     state.disconnect_reason=reason;
     if(ssid)snprintf(state.connected_ssid,sizeof(state.connected_ssid),"%s",ssid);
+    if(!associated)capabilities.channel_mhz=0;
     if(!authenticated){state.has_ip=false;state.ip[0]=0;state.credentials_saved=false;}
     taskEXIT_CRITICAL(&lock);
+    mark_state_dirty();
 }
 bool ax900_connection_is_current(uint32_t connection_id) {
     taskENTER_CRITICAL(&lock);
@@ -114,11 +125,12 @@ void ax_ip_state(const char *ip) {
     state.has_ip=ip && ip[0] && state.authenticated;
     snprintf(state.ip,sizeof(state.ip),"%s",state.has_ip?ip:"");
     taskEXIT_CRITICAL(&lock);
+    mark_state_dirty();
 }
 void ax_packet_count(bool tx,bool dropped) {
-    taskENTER_CRITICAL(&lock);
-    if(dropped)state.rx_dropped++;else if(tx)state.tx_packets++;else state.rx_packets++;
-    taskEXIT_CRITICAL(&lock);
+    if(dropped)atomic_fetch_add_explicit(&stat_rx_dropped,1u,memory_order_relaxed);
+    else if(tx)atomic_fetch_add_explicit(&stat_tx_packets,1u,memory_order_relaxed);
+    else atomic_fetch_add_explicit(&stat_rx_packets,1u,memory_order_relaxed);
 }
 void ax_free_connect_request(ax_connect_request_t *request) {
     if(request){mbedtls_platform_zeroize(request,sizeof(*request));free(request);}
@@ -133,8 +145,10 @@ static esp_err_t queue_connect_intent(ax_connect_request_t *request,bool automat
         target=request->ap;target_valid=true;
         requested_connection=request;connect_requested=true;automatic_request=automatic;
         state.connecting=true;state.connection_id++;state.connected_frequency=request->ap.frequency;
+        mark_control_dirty();mark_state_dirty();
     }
     taskEXIT_CRITICAL(&lock);
+    if(ready)ax_wake_tx();
     if(!ready)ax_free_connect_request(request);
     return ready?ESP_OK:ESP_ERR_INVALID_STATE;
 }
@@ -180,7 +194,8 @@ esp_err_t ax900_test_association(const ax900_ap_t *ap) {
     return queue_connect(request);
 }
 esp_err_t ax900_disconnect(void) {
-    taskENTER_CRITICAL(&lock);bool ready=lifecycle==AX900_RUNNING && client!=NULL;if(ready){disconnect_requested=true;ax_recovery_select(&recovery,false);}taskEXIT_CRITICAL(&lock);
+    taskENTER_CRITICAL(&lock);bool ready=lifecycle==AX900_RUNNING && client!=NULL;if(ready){disconnect_requested=true;ax_recovery_select(&recovery,false);mark_control_dirty();}taskEXIT_CRITICAL(&lock);
+    if(ready)ax_wake_tx();
     return ready?ESP_OK:ESP_ERR_INVALID_STATE;
 }
 esp_err_t ax900_connect_saved(const ax900_ap_t *ap) {
@@ -195,15 +210,16 @@ bool ax900_has_saved(const ax900_ap_t *ap) {
 esp_err_t ax900_forget_saved(void) {
     taskENTER_CRITICAL(&lock);
     if(lifecycle!=AX900_RUNNING || !client){taskEXIT_CRITICAL(&lock);return ESP_ERR_INVALID_STATE;}
-    forget_requested=true;ax_recovery_select(&recovery,false);taskEXIT_CRITICAL(&lock);
+    forget_requested=true;ax_recovery_select(&recovery,false);mark_control_dirty();taskEXIT_CRITICAL(&lock);
+    ax_wake_tx();
     return ESP_OK;
 }
 static esp_err_t profile_request(const ax900_ap_t *ap,unsigned action,bool enabled) {
     if(!ap || !ap->ssid_len || ap->ssid_len>32)return ESP_ERR_INVALID_ARG;
     taskENTER_CRITICAL(&lock);
     bool ready=lifecycle==AX900_RUNNING && client && !profile_action && !forget_requested;
-    if(ready){profile_target=*ap;profile_auto=enabled;profile_action=action;}
-    taskEXIT_CRITICAL(&lock);return ready?ESP_OK:ESP_ERR_INVALID_STATE;
+    if(ready){profile_target=*ap;profile_auto=enabled;profile_action=action;mark_control_dirty();}
+    taskEXIT_CRITICAL(&lock);if(ready)ax_wake_tx();return ready?ESP_OK:ESP_ERR_INVALID_STATE;
 }
 esp_err_t ax900_forget_network(const ax900_ap_t *ap){return profile_request(ap,1,false);}
 esp_err_t ax900_set_auto_connect(const ax900_ap_t *ap,bool enabled){return profile_request(ap,2,enabled);}
@@ -223,6 +239,9 @@ void ax900_get_status(ax900_status_t *out) {
     int64_t remaining=recovery.due-esp_timer_get_time();
     out->reconnect_in_ms=recovery.pending && remaining>0?(uint32_t)(remaining/1000):0;
     taskEXIT_CRITICAL(&lock);
+    out->tx_packets=atomic_load_explicit(&stat_tx_packets,memory_order_relaxed);
+    out->rx_packets=atomic_load_explicit(&stat_rx_packets,memory_order_relaxed);
+    out->rx_dropped=atomic_load_explicit(&stat_rx_dropped,memory_order_relaxed);
 }
 void ax900_get_link_status(ax900_link_status_t *out) {
     if(!out)return;
@@ -237,9 +256,6 @@ void ax900_get_link_status(ax900_link_status_t *out) {
     out->associated=state.associated;
     out->authenticated=state.authenticated;
     out->has_ip=state.has_ip;
-    out->tx_packets=state.tx_packets;
-    out->rx_packets=state.rx_packets;
-    out->rx_dropped=state.rx_dropped;
     out->disconnect_reason=state.disconnect_reason;
     out->connection_id=state.connection_id;
     out->connected_frequency=state.connected_frequency;
@@ -257,6 +273,9 @@ void ax900_get_link_status(ax900_link_status_t *out) {
     int64_t remaining=recovery.due-esp_timer_get_time();
     out->reconnect_in_ms=recovery.pending && remaining>0?(uint32_t)(remaining/1000):0;
     taskEXIT_CRITICAL(&lock);
+    out->tx_packets=atomic_load_explicit(&stat_tx_packets,memory_order_relaxed);
+    out->rx_packets=atomic_load_explicit(&stat_rx_packets,memory_order_relaxed);
+    out->rx_dropped=atomic_load_explicit(&stat_rx_dropped,memory_order_relaxed);
 }
 size_t ax900_get_scan_results(ax900_ap_t *out,size_t capacity,uint32_t *generation) {
     taskENTER_CRITICAL(&lock);
@@ -269,20 +288,38 @@ void ax_set_ready(bool band5) {
     taskENTER_CRITICAL(&lock);
     state.ready=true;state.supports_5ghz=band5;
     taskEXIT_CRITICAL(&lock);
+    mark_state_dirty();
 }
 esp_err_t ax900_request_scan(void) {
     taskENTER_CRITICAL(&lock);
     esp_err_t e=lifecycle==AX900_RUNNING && !operation_active && state.ready && !state.scanning && !scan_requested && !state.connecting && !state.associated ? ESP_OK : ESP_ERR_INVALID_STATE;
-    if(e==ESP_OK) scan_requested=true;
+    if(e==ESP_OK){scan_requested=true;mark_control_dirty();}
     taskEXIT_CRITICAL(&lock);
+    if(e==ESP_OK)ax_wake_tx();
     return e;
 }
-void ax_pump(unsigned ms) {usb_host_client_handle_events(client,pdMS_TO_TICKS(ms));}
+// The client stays registered throughout the netif lifetime. Called outside io_lock.
+void ax_wake_tx(void){if(client)usb_host_client_unblock(client);}
+static esp_err_t refill_rx(ax900_device_t *d);
+static void service_rx(ax900_device_t *d);
+void ax_pump(unsigned ms) {
+    usb_host_client_handle_events(client,pdMS_TO_TICKS(ms));
+    // Bound each callback batch. Resubmitting inside a completion callback
+    // can keep the event loop busy indefinitely while TCP ACKs wait.
+    if(active && active->rx[0] && !active->stopping && !active->gone && !active->fault)
+        service_rx(active);
+}
 
 void ax_message(ax900_device_t *d,uint16_t id,const uint8_t *p,size_t n) {
     if(id==AIC_SM_CONNECT_IND && n>=14 && p[9]==d->vif) {
         d->link_status=get16(p);d->associated=d->link_status==0;d->link_event=true;
         if(d->associated){memcpy(d->bssid,p+2,6);d->station=p[10];d->qos=p[12]!=0;}
+        unsigned width=ax_phy_width(p,n,d->phy.target);
+        taskENTER_CRITICAL(&lock);capabilities.channel_mhz=width;taskEXIT_CRITICAL(&lock);
+        ax_phy_result(&d->phy,width,!d->associated);
+        ESP_LOGI("AXPHY","association status=%u requested=%s primary=%u width_MHz=%u center_MHz=%lu narrow=%u blocked=%u",
+                 (unsigned)d->link_status,ax_phy_name(d->phy.mode),(unsigned)d->phy.target,width,
+                 width?(unsigned long)get32(p+828):0UL,d->phy.narrow,(unsigned)d->phy.blocked);
         ESP_LOGI(TAG,"Association result=%u station=%u QoS=%u",d->link_status,d->station,d->qos);
         if(n>=18)ESP_LOGI(TAG,"Association report bytes=%u request_IE=%u response_IE=%u",(unsigned)n,get16(p+14),get16(p+16));
     }
@@ -295,6 +332,13 @@ void ax_message(ax900_device_t *d,uint16_t id,const uint8_t *p,size_t n) {
         ESP_LOGI(TAG,"SCAN_DONE status=%u firmware_results=%u",p[1],p[2]);
     }
     if(id!=0x1004 || n<48) return;
+    // The directed refresh is separate from a UI scan. Do not publish it
+    // into the AP list or infer support from a nearby AP on the same channel.
+    if(d->probing_target && get16(p+4)==d->phy.target && !memcmp(p+28,d->bssid,6)){
+        ax_ap_phy_t report=ax_phy_scan(p,n,d->phy.target,d->bssid);
+        // Do not let an incomplete trailing result erase a complete report.
+        if((report.vht && report.center) || !d->phy.ap.center)d->phy.ap=report;
+    }
     taskENTER_CRITICAL(&lock);bool scanning=state.scanning;taskEXIT_CRITICAL(&lock);
     if(!scanning)return;
     size_t flen=get16(p);
@@ -339,18 +383,138 @@ static void transport_fault(ax900_device_t *d,esp_err_t error) {
     state.ready=false;state.has_ip=false;state.ip[0]=0;
     state.usb_errors++;state.transport_error=error;
     taskEXIT_CRITICAL(&lock);
+    mark_state_dirty();mark_control_dirty();
 }
-static void receive_cb(usb_transfer_t *t) {
-    ax900_device_t *d=t->context;d->rx_pending=false;
-    if(d->stopping || d->gone || d->fault)return;
-    if(t->status!=USB_TRANSFER_STATUS_COMPLETED){
-        d->endpoint_stalled=t->status==USB_TRANSFER_STATUS_STALL;transport_fault(d,ESP_FAIL);return;
+// Host has already flushed the halted pipe before running callbacks.
+// Only recover the live network data path. Never retry commands or replay
+// possibly delivered packets. Let TCP repair gaps, then fall back to device
+// recovery on a persistent fault or failed endpoint clear.
+static bool resume_data_ep(ax900_device_t *d,const usb_transfer_t *t){
+    if(t->status!=USB_TRANSFER_STATUS_ERROR || !d->runtime || !d->associated ||
+       d->fault || d->gone || d->stopping || d->waiting_id)return false;
+    int64_t now=esp_timer_get_time();
+    if(!d->usb_recovery_start || now-d->usb_recovery_start>5000000){
+        d->usb_recovery_start=now;d->usb_recoveries=0;
     }
+    if(d->usb_recoveries>=3)return false;
+    d->usb_recoveries++;
+    esp_err_t e=usb_host_endpoint_clear(d->usb,t->bEndpointAddress);
+    ESP_LOGW(TAG,"USB data EP %02x error, clear %u/3: %s",t->bEndpointAddress,d->usb_recoveries,esp_err_to_name(e));
+    if(e!=ESP_OK)return false;
+    taskENTER_CRITICAL(&lock);
+    state.usb_errors++;
+    taskEXIT_CRITICAL(&lock);
+    return true;
+}
+static void parse_rx(ax900_device_t *d,usb_transfer_t *t){
+#ifdef TAB5_UDP_PROBE
+    int64_t start=esp_timer_get_time();
+#endif
     if(!ax_walk_records(t->data_buffer,t->actual_num_bytes,dispatch_message,ax_net_receive,d))
         ESP_LOGW(TAG,"Malformed USB record discarded");
-    esp_err_t e=usb_host_transfer_submit(t);
-    d->rx_pending=e==ESP_OK;
-    if(e!=ESP_OK)transport_fault(d,e);
+#ifdef TAB5_UDP_PROBE
+    ax_metric_add(AX900_RX_PARSE_US,esp_timer_get_time()-start);
+    ax_metric_add(AX900_RX_COMPLETIONS,1);
+#endif
+}
+static void receive_cb(usb_transfer_t *t) {
+    ax900_device_t *d=t->context;
+    unsigned slot=0;
+    while(slot<AX_RX_SLOTS && d->rx[slot]!=t)slot++;
+    if(slot==AX_RX_SLOTS || !(d->rx_pending&(1u<<slot))){
+        transport_fault(d,ESP_ERR_INVALID_STATE);return;
+    }
+    d->rx_pending&=~(1u<<slot);
+    if(d->stopping || d->gone || d->fault)return;
+    if(t->status!=USB_TRANSFER_STATUS_COMPLETED){
+        // The host flushes the rest of this endpoint's queue on error.
+        // Only accept sibling cancellations following a successful clear.
+        if(t->status==USB_TRANSFER_STATUS_CANCELED && d->rx_flushed)return;
+        if(resume_data_ep(d,t)){d->rx_flushed=true;return;}
+        d->endpoint_stalled=t->status==USB_TRANSFER_STATUS_STALL;
+        transport_fault(d,ESP_FAIL);return;
+    }
+#ifdef TAB5_UDP_PROBE
+    if(!d->rx_pending)d->rx_empty_at=esp_timer_get_time();
+#endif
+#ifdef TAB5_RX_PIPE
+    // Each slot can complete at most once per host event batch. Preserve USB
+    // order, including management messages, and pin the buffer until parsed.
+    d->rx_held|=1u<<slot;
+    d->rx_done[d->rx_done_count++]=slot;
+#else
+    parse_rx(d,t);
+#endif
+}
+static esp_err_t refill_rx(ax900_device_t *d){
+    d->rx_flushed=false;
+    for(unsigned i=0;i<AX_RX_SLOTS && d->rx[i];i++){
+#ifdef TAB5_RX_PIPE
+        if(__builtin_popcount(d->rx_pending)>=AX_RX_DEPTH_USB)break;
+        if(d->rx_held&(1u<<i))continue;
+#endif
+        if(d->rx_pending&(1u<<i))continue;
+        esp_err_t e=usb_host_transfer_submit(d->rx[i]);
+        if(e!=ESP_OK){transport_fault(d,e);return e;}
+        d->rx_pending|=1u<<i;
+#ifdef TAB5_UDP_PROBE
+        if(d->rx_empty_at){
+            ax_metric_add(AX900_RX_REFILL_US,esp_timer_get_time()-d->rx_empty_at);
+            ax_metric_add(AX900_RX_DRAINED,1);
+            d->rx_empty_at=0;
+        }
+#endif
+    }
+    return ESP_OK;
+}
+static void service_rx(ax900_device_t *d){
+    if(refill_rx(d)!=ESP_OK)return;
+#ifdef TAB5_RX_PIPE
+    // Refill from the spare first, then release completed slots one by one.
+    // Even without a spare, rearm the first slot before parsing the second.
+    for(unsigned i=0;i<d->rx_done_count;i++){
+        unsigned slot=d->rx_done[i];
+        parse_rx(d,d->rx[slot]);
+        d->rx_held&=~(1u<<slot);
+        if(d->fault || d->gone || d->stopping || refill_rx(d)!=ESP_OK)return;
+    }
+    d->rx_done_count=0;
+#endif
+}
+static esp_err_t start_rx(ax900_device_t *d){
+    // Only the runtime radio uses multiple buffers. Loader commands
+    // retain a single 16 KiB request; never shrink a USB record buffer.
+    unsigned count=d->runtime?AX_RX_SLOTS:1;
+    for(unsigned i=0;i<count;i++){
+        usb_transfer_t *t=NULL;
+        esp_err_t e=usb_host_transfer_alloc(16384,0,&t);
+        if(e!=ESP_OK){
+            if(!i)return e;
+            ESP_LOGW(TAG,"USB RX allocation limited to %u slots",i);
+            break;
+        }
+        t->device_handle=d->usb;t->bEndpointAddress=d->in_ep;
+        t->num_bytes=16384;t->callback=receive_cb;t->context=d;
+        d->rx[i]=t;
+    }
+    unsigned allocated=0;
+    while(allocated<count && d->rx[allocated])allocated++;
+    ESP_LOGI(TAG,"USB RX runtime=%d buffers=%u depth=%u",d->runtime,allocated,(unsigned)AX_RX_DEPTH_USB);
+    return refill_rx(d);
+}
+static void release_rx(ax900_device_t *d){
+    if(d->rx_pending)return;
+    for(unsigned i=0;i<AX_RX_SLOTS;i++){
+        if(d->rx[i])usb_host_transfer_free(d->rx[i]);
+        d->rx[i]=NULL;
+    }
+    d->rx_flushed=false;
+#ifdef TAB5_RX_PIPE
+    d->rx_done_count=d->rx_held=0;
+#endif
+#ifdef TAB5_UDP_PROBE
+    d->rx_empty_at=0;
+#endif
 }
 static void done_cb(usb_transfer_t *t) {((struct ax_usb_wait *)t->context)->done=true;}
 static void free_tx(ax900_device_t *d) {
@@ -393,9 +557,13 @@ static void data_done(usb_transfer_t *t) {
     slot->pending=false;ax_metric_add(AX900_USB_INFLIGHT,-1);
     if(d->gone || d->stopping)return;
     if(t->status!=USB_TRANSFER_STATUS_COMPLETED || t->actual_num_bytes!=t->num_bytes){
+        ax_metric_add(AX900_TX_USB_FAILED,1);
+        if(t->status==USB_TRANSFER_STATUS_CANCELED && d->tx_flushed)return;
+        if(resume_data_ep(d,t)){d->tx_flushed=true;return;}
         d->endpoint_stalled=t->status==USB_TRANSFER_STATUS_STALL;
-        ax_metric_add(AX900_TX_USB_FAILED,1);transport_fault(d,ESP_FAIL);return;
+        transport_fault(d,ESP_FAIL);return;
     }
+    d->tx_flushed=false;
     ax_packet_count(true,false);ax_metric_add(AX900_TX_BYTES,slot->bytes);
 }
 bool ax_data_tx_available(ax900_device_t *d) {
@@ -461,13 +629,7 @@ esp_err_t ax_data_tx(ax900_device_t *d,const uint8_t *ethernet,size_t length) {
 }
 esp_err_t ax_command(ax900_device_t *d,uint16_t req,uint16_t cfm,const void *p,size_t n,void *r,size_t cap,size_t *got) {
     if(d->gone || d->fault || d->stopping || n>2048 || (n&&!p))return ESP_ERR_INVALID_STATE;
-    if(!d->rx) {
-        TRY(usb_host_transfer_alloc(16384,0,&d->rx));
-        d->rx->device_handle=d->usb;d->rx->bEndpointAddress=d->in_ep;
-        d->rx->num_bytes=16384;d->rx->callback=receive_cb;d->rx->context=d;
-        esp_err_t e=usb_host_transfer_submit(d->rx);
-        if(e!=ESP_OK){transport_fault(d,e);return e;}d->rx_pending=true;
-    }
+    if(!d->rx[0]){TRY(start_rx(d));}
     uint8_t *frame=calloc(1,n+16);if(!frame)return ESP_ERR_NO_MEM;
     put16(frame,n+12);frame[2]=0x11;put16(frame+8,req);
     put16(frame+10,req>>10);put16(frame+12,100);put16(frame+14,n);
@@ -490,11 +652,37 @@ esp_err_t ax_command(ax900_device_t *d,uint16_t req,uint16_t cfm,const void *p,s
     if(e!=ESP_OK)ESP_LOGE(TAG,"command %04x -> %04x: %s",req,cfm,esp_err_to_name(e));
     return e;
 }
+// Non-faulting command variant for optional hints/diagnostics (e.g. PS_MODE, STA_INFO).
+// A missing confirmation times out cleanly without tearing down an active link.
+esp_err_t ax_command_optional(ax900_device_t *d,uint16_t req,uint16_t cfm,const void *p,size_t n,void *r,size_t cap,size_t *got,unsigned timeout_ms) {
+    if(d->gone || d->fault || d->stopping || n>2048 || (n&&!p))return ESP_ERR_INVALID_STATE;
+    if(!d->rx[0]){TRY(start_rx(d));}
+    uint8_t *frame=calloc(1,n+16);if(!frame)return ESP_ERR_NO_MEM;
+    put16(frame,n+12);frame[2]=0x11;put16(frame+8,req);
+    put16(frame+10,req>>10);put16(frame+12,100);put16(frame+14,n);
+    if(n)memcpy(frame+16,p,n);
+    d->waiting_id=cfm;d->reply_done=false;d->reply_len=0;d->reply_error=ESP_OK;
+    esp_err_t e=transfer(d,d->out_ep,frame,n+16,NULL);free(frame);
+    if(e==ESP_OK && cfm) {
+        int64_t until=esp_timer_get_time()+(int64_t)timeout_ms*1000;
+        while(!d->reply_done && !d->gone && !d->fault && esp_timer_get_time()<until)ax_pump(10);
+        if(d->gone || d->fault)e=ESP_ERR_INVALID_STATE;
+        else if(!d->reply_done)e=ESP_ERR_TIMEOUT;
+        else e=d->reply_error;
+        if(e==ESP_OK) {
+            if(got)*got=d->reply_len;
+            if(r && d->reply_len>cap)e=ESP_ERR_INVALID_SIZE;
+            else if(r)memcpy(r,d->reply,d->reply_len);
+        }
+    }
+    d->waiting_id=0;
+    return e;
+}
 static void event_cb(const usb_host_client_event_msg_t *e,void *arg) {
-    if(e->event==USB_HOST_CLIENT_EVENT_NEW_DEV && e->new_dev.address<128)pending[e->new_dev.address]=true;
+    if(e->event==USB_HOST_CLIENT_EVENT_NEW_DEV && e->new_dev.address<128){pending[e->new_dev.address]=true;mark_hotplug_dirty();}
     if(e->event==USB_HOST_CLIENT_EVENT_DEV_GONE) {
-        for(int i=1;i<128;i++)if(opened[i]==e->dev_gone.dev_hdl)removed[i]=true;
-        if(active && active->usb==e->dev_gone.dev_hdl)active->gone=true;
+        for(int i=1;i<128;i++)if(opened[i]==e->dev_gone.dev_hdl){removed[i]=true;mark_hotplug_dirty();}
+        if(active && active->usb==e->dev_gone.dev_hdl){active->gone=true;mark_hotplug_dirty();}
     }
 }
 // Nonblocking teardown: never free objects still owned by the USB host.
@@ -520,7 +708,7 @@ static bool drain_device(ax900_device_t *d) {
     }
     if(d->tx)free_tx(d);
     for(unsigned i=0;i<AX_DATA_SLOTS;i++)if(d->data[i].transfer){usb_host_transfer_free(d->data[i].transfer);d->data[i].transfer=NULL;}
-    if(d->rx){usb_host_transfer_free(d->rx);d->rx=NULL;}
+    release_rx(d);
     return true;
 }
 static bool stop_device(ax900_device_t *d) {
@@ -545,6 +733,7 @@ static void retry_usb(uint8_t address) {
     usb_retry_at[address]=esp_timer_get_time()+(INT64_C(1000000)<<usb_attempts[address]);
     usb_attempts[address]++;
     taskENTER_CRITICAL(&lock);state.usb_recoveries++;taskEXIT_CRITICAL(&lock);
+    mark_hotplug_dirty();
     ax_status("Recovering AX900 USB transport");
 }
 static esp_err_t attach_device_inner(uint8_t address) {
@@ -560,7 +749,7 @@ static esp_err_t attach_device_inner(uint8_t address) {
     TRY(usb_host_get_active_config_descriptor(opened[address],&cfg));
     usb_print_config_descriptor(cfg,NULL);
     ax900_device_t *d=calloc(1,sizeof(*d));if(!d)return ESP_ERR_NO_MEM;
-    d->usb=opened[address];d->address=address;d->runtime=runtime;d->station=0xff;
+    d->phy.pid=desc->idProduct;d->usb=opened[address];d->address=address;d->runtime=runtime;d->station=0xff;
     const uint8_t *raw=(const uint8_t *)cfg;bool selected=false;
     for(size_t off=cfg->bLength;off+2<=cfg->wTotalLength;) {
         size_t len=raw[off];if(len<2 || off+len>cfg->wTotalLength)break;
@@ -581,6 +770,7 @@ static esp_err_t attach_device_inner(uint8_t address) {
     esp_err_t e=usb_host_interface_claim(client,d->usb,d->interface,0);
     if(e!=ESP_OK){free(d);return e;}active=d;
     taskENTER_CRITICAL(&lock);state.present=true;taskEXIT_CRITICAL(&lock);
+    mark_state_dirty();
     if(msc) {
         ax_status("Switching AX900 to Wi-Fi mode");
         uint8_t cbw[31]={0x55,0x53,0x42,0x43,0x78,0x56,0x34,0x12};
@@ -600,7 +790,7 @@ static esp_err_t attach_device_inner(uint8_t address) {
         if(e==ESP_OK){
             ax_set_ready(d->supports_5ghz);usb_stable_since=esp_timer_get_time();
             ax_status("AX900 radio ready");
-            taskENTER_CRITICAL(&lock);if(!recovery.enabled)scan_requested=true;taskEXIT_CRITICAL(&lock);
+            taskENTER_CRITICAL(&lock);if(!recovery.enabled){scan_requested=true;mark_control_dirty();}taskEXIT_CRITICAL(&lock);
         }
     }
     return e;
@@ -635,7 +825,7 @@ static void recover_device(ax900_device_t *d) {
     if(e==ESP_OK){
         ax_set_ready(d->supports_5ghz);usb_stable_since=esp_timer_get_time();
         ax_status("AX900 USB transport recovered");
-        taskENTER_CRITICAL(&lock);if(!recovery.enabled)scan_requested=true;taskEXIT_CRITICAL(&lock);
+        taskENTER_CRITICAL(&lock);if(!recovery.enabled){scan_requested=true;mark_control_dirty();}taskEXIT_CRITICAL(&lock);
     } else transport_fault(d,e); // next worker iteration schedules the bounded retry
 }
 static void attach_device(uint8_t address) {
@@ -652,6 +842,7 @@ static void attach_device(uint8_t address) {
     }
 }
 static void publish_event(void){
+    if(!atomic_exchange_explicit(&state_dirty,false,memory_order_acq_rel))return;
     ax900_link_status_t s;ax900_get_link_status(&s);ax900_event_t event={0};
     event.flags=(s.present?AX900_STATE_PRESENT:0)|(s.ready?AX900_STATE_READY:0)|(s.scanning?AX900_STATE_SCANNING:0)|
         (s.connecting?AX900_STATE_CONNECTING:0)|(s.associated?AX900_STATE_ASSOCIATED:0)|
@@ -660,7 +851,7 @@ static void publish_event(void){
     event.lifecycle=ax900_get_lifecycle();event.saved_networks=s.saved_networks;
     if(memcmp(&event,&previous_event,sizeof(event))){
         if(esp_event_post(AX900_EVENTS,AX900_EVENT_STATE_CHANGED,&event,sizeof(event),0)==ESP_OK)previous_event=event;
-        else ax_metric_add(AX900_EVENT_DROPPED,1);
+        else{ax_metric_add(AX900_EVENT_DROPPED,1);mark_state_dirty();}
     }
 }
 static bool shutdown_step(void){
@@ -680,18 +871,34 @@ static bool shutdown_step(void){
     ax_connect_request_t *cancelled=requested_connection;requested_connection=NULL;
     scan_requested=connect_requested=disconnect_requested=forget_requested=false;profile_action=0;
     memset(usb_retry_at,0,sizeof(usb_retry_at));
-    taskEXIT_CRITICAL(&lock);ax_free_connect_request(cancelled);ax_status("AX900 stopped");return true;
+    taskEXIT_CRITICAL(&lock);mark_state_dirty();ax_free_connect_request(cancelled);ax_status("AX900 stopped");return true;
 }
 ax900_lifecycle_t ax900_get_lifecycle(void){taskENTER_CRITICAL(&lock);ax900_lifecycle_t value=lifecycle;taskEXIT_CRITICAL(&lock);return value;}
 esp_err_t ax900_stop(void){
     taskENTER_CRITICAL(&lock);
     if(lifecycle!=AX900_RUNNING){taskEXIT_CRITICAL(&lock);return ESP_ERR_INVALID_STATE;}
     lifecycle=AX900_STOPPING;state.ready=false;state.has_ip=false;state.connection_id++;
-    ax_recovery_select(&recovery,false);taskEXIT_CRITICAL(&lock);
+    ax_recovery_select(&recovery,false);mark_control_dirty();mark_state_dirty();taskEXIT_CRITICAL(&lock);
+    ax_wake_tx();
     ax900_test_cancel();return ESP_OK;
 }
 static bool client_step(void) {
-    ax_pump(20);
+    static int64_t next_housekeeping;
+    bool busy=active && !active->stopping && active->runtime && !active->fault &&
+        (ax_rx_backlog() || (ax_data_tx_available(active) && ax_tx_backlog()));
+    ax_pump(busy?0:20);
+    int64_t now_us=esp_timer_get_time();
+    // Fast path for steady-state streaming: service RX/TX immediately and defer
+    // periodic USB table scans and multi-second watchdogs to 50 ms intervals.
+    if(active && active->runtime && !active->gone && !active->fault && !active->stopping &&
+       !atomic_load_explicit(&control_dirty,memory_order_acquire) &&
+       !atomic_load_explicit(&usb_hotplug_dirty,memory_order_acquire) &&
+       now_us<next_housekeeping) {
+        ax_net_poll(active);
+        return false;
+    }
+    next_housekeeping=now_us+50000;
+    (void)atomic_exchange_explicit(&control_dirty,false,memory_order_acq_rel);
     ax900_lifecycle_t phase=ax900_get_lifecycle();
     if(phase==AX900_STOPPING){(void)shutdown_step();return false;}
     if(phase==AX900_STARTING)return false;
@@ -741,17 +948,21 @@ static bool client_step(void) {
         if(active->gone || !active->runtime)(void)stop_device(active);
         else recover_device(active);
     }
-    for(int i=1;i<128;i++) {
-        if(removed[i]) {
-            usb_retry_at[i]=0;usb_attempts[i]=0;pending[i]=false;
-            if(active && active->address==i)continue; // host still owns a transfer
-            removed[i]=false;
-            if(opened[i])usb_host_device_close(client,opened[i]);opened[i]=NULL;
-            taskENTER_CRITICAL(&lock);if(!active)state.present=false;taskEXIT_CRITICAL(&lock);
+    if(atomic_exchange_explicit(&usb_hotplug_dirty,false,memory_order_acq_rel) || !active){
+        bool retry_pending=false;
+        for(int i=1;i<128;i++) {
+            if(removed[i]) {
+                usb_retry_at[i]=0;usb_attempts[i]=0;pending[i]=false;
+                if(active && active->address==i){retry_pending=true;continue;} // host still owns a transfer
+                removed[i]=false;
+                if(opened[i])usb_host_device_close(client,opened[i]);opened[i]=NULL;
+                taskENTER_CRITICAL(&lock);if(!active){state.present=false;mark_state_dirty();}taskEXIT_CRITICAL(&lock);
+            }
+            if(!active && (pending[i] || (usb_retry_at[i] && esp_timer_get_time()>=usb_retry_at[i]))) {
+                pending[i]=false;usb_retry_at[i]=0;attach_device(i);
+            } else if(usb_retry_at[i])retry_pending=true;
         }
-        if(!active && (pending[i] || (usb_retry_at[i] && esp_timer_get_time()>=usb_retry_at[i]))) {
-            pending[i]=false;usb_retry_at[i]=0;attach_device(i);
-        }
+        if(retry_pending)mark_hotplug_dirty();
     }
     if(active && active->runtime && !active->gone && !active->fault && !active->stopping) {
 #if CONFIG_AX900_FAULT_INJECTION
@@ -781,12 +992,13 @@ static bool client_step(void) {
     bool automatic=idle && ax_recovery_take(&recovery,esp_timer_get_time());
     uint32_t intent=recovery.intent;
     bool scan=idle && (scan_requested || automatic);
-    if(scan){scan_requested=false;state.scanning=true;state.ap_count=0;}
+    if(scan){scan_requested=false;state.scanning=true;state.ap_count=0;mark_state_dirty();}
     taskEXIT_CRITICAL(&lock);
     if(scan && active && !active->gone && !active->fault && !active->stopping) {
         ax_status(automatic?"Reconnecting: scanning saved network":"Scanning 2.4 / 5 GHz");
         esp_err_t e=ax_scan(active);
         taskENTER_CRITICAL(&lock);state.scanning=false;state.scan_generation++;size_t count=state.ap_count;
+        mark_state_dirty();
         bool reconnect=automatic && recovery.enabled && recovery.intent==intent && !connect_requested && !disconnect_requested;
         ax900_ap_t desired=target;bool filter=target_valid;
         taskEXIT_CRITICAL(&lock);
@@ -820,7 +1032,8 @@ esp_err_t ax900_start(void) {
     recovery=(ax_recovery_t){.enabled=true,.pending=true};target_valid=false;
     if(!ax_profile_auto_count())ax_recovery_select(&recovery,false);
     if(resume){
-        taskENTER_CRITICAL(&lock);resume_requested=true;lifecycle=AX900_RUNNING;taskEXIT_CRITICAL(&lock);
+        taskENTER_CRITICAL(&lock);resume_requested=true;lifecycle=AX900_RUNNING;mark_control_dirty();mark_state_dirty();taskEXIT_CRITICAL(&lock);
+        ax_wake_tx();
         ax_status("Resuming AX900");return ESP_OK;
     }
     usb_host_client_config_t cfg={.is_synchronous=false,.max_num_event_msg=10,.async={.client_event_callback=event_cb}};
@@ -830,10 +1043,10 @@ esp_err_t ax900_start(void) {
     uint8_t addresses[127];int count=0;
     e=usb_host_device_addr_list_fill(sizeof(addresses),addresses,&count);
     if(e!=ESP_OK){usb_host_client_deregister(client);client=NULL;goto failed;}
-    for(int i=0;i<count;i++)if(addresses[i] && addresses[i]<128)pending[addresses[i]]=true;
+    for(int i=0;i<count;i++)if(addresses[i] && addresses[i]<128){pending[addresses[i]]=true;mark_hotplug_dirty();}
     ax_status("Waiting for AX900");
-    taskENTER_CRITICAL(&lock);lifecycle=AX900_RUNNING;taskEXIT_CRITICAL(&lock);
-    if(xTaskCreate(client_task,"ax900",24576,NULL,5,NULL)!=pdPASS){usb_host_client_deregister(client);client=NULL;e=ESP_ERR_NO_MEM;goto failed;}
+    taskENTER_CRITICAL(&lock);lifecycle=AX900_RUNNING;mark_control_dirty();mark_state_dirty();taskEXIT_CRITICAL(&lock);
+    if(xTaskCreate(client_task,"ax900",16384,NULL,6,NULL)!=pdPASS){usb_host_client_deregister(client);client=NULL;e=ESP_ERR_NO_MEM;goto failed;}
     return ESP_OK;
  failed:
     taskENTER_CRITICAL(&lock);lifecycle=AX900_STOPPED;taskEXIT_CRITICAL(&lock);return e;
